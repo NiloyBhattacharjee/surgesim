@@ -237,6 +237,40 @@ describe("RetryPolicy: exponential backoff", () => {
     expect(val(r, "gaveUp.mean")).toBeCloseTo(0, 9);
   });
 
+  it("policies stack: 3 layers of 4 attempts over a database that always fails make 4^3 = 64 calls per request", () => {
+    // Each inner policy gives up to the one around it, so every outer attempt buys a full set of inner ones.
+    const layer = (name: string, next: string, giveUp: string): Comp => ({ type: "RetryPolicy", name, inputs: { maxAttempts: 4, baseDelay: 0.01, jitter: "none" }, links: { next, giveUp } });
+    const r = run(
+      model([
+        gen("gen", "outer"),
+        layer("outer", "middle", "gaveUp"),
+        layer("middle", "inner", "outer"),
+        layer("inner", "db", "middle"),
+        { type: "WorkerPool", name: "db", inputs: { concurrency: 1, serviceTime: 0.001, failureProbability: 1 }, links: { onFailure: "inner" } },
+        sink("gaveUp"),
+      ]),
+    );
+    expect(val(r, "db.NumberFailed")).toBe(64);
+    expect(val(r, "gaveUp.count")).toBe(1);
+  });
+
+  it("a duplicate delivery that fails after the policy gave up does not start over", () => {
+    // One attempt allowed; the work (5 s) outlives the visibility timeout (2 s), so the message is delivered at t=0 and t=2
+    // and fails at t=5 (given up) and t=7 (no attempts left either).
+    const r = run(
+      model([
+        gen("gen", "retry"),
+        { type: "RetryPolicy", name: "retry", inputs: { maxAttempts: 1 }, links: { next: "mq", giveUp: "gaveUp" } },
+        { type: "MessageQueue", name: "mq", inputs: { visibilityTimeout: 2, maxReceiveCount: 2 } },
+        { type: "WorkerPool", name: "pool", inputs: { concurrency: 2, serviceTime: 5, failureProbability: 1 }, links: { queue: "mq", onFailure: "retry" } },
+        sink("gaveUp"),
+      ]),
+    );
+    expect(val(r, "retry.NumberRequests")).toBe(1);
+    expect(val(r, "retry.NumberAttempts")).toBe(1);
+    expect(val(r, "pool.NumberFailed")).toBe(2);
+  });
+
   describe("jitter (1000 requests, delays d = 1, 2, 4)", () => {
     const many = { interArrivalTime: 0.0001, maxNumber: 1000 };
     it("full jitter: each delay is U(0,d), so the mean total is 0.5 * 7 = 3.5", () => {

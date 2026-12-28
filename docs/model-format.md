@@ -198,8 +198,13 @@ entity is forwarded immediately; one that returns is a failed attempt and is ret
 | `maxDelay` | number ≥ 0 (s) | uncapped | Cap applied before jitter. |
 | `jitter` | `"none"` \| `"full"` \| `"equal"` | `"full"` | `none`: d. `full`: uniform on [0, d]. `equal`: uniform on [d/2, d]. |
 
-The delay before retry *n* is `d = min(maxDelay, baseDelay × multiplier^(n−1))`. The attempt count is stored
-on the entity, so an entity should pass through a given `RetryPolicy` only once.
+The delay before retry *n* is `d = min(maxDelay, baseDelay × multiplier^(n−1))`.
+
+**Stacking.** To model retries at several layers, link the inner policy's `giveUp` to the outer policy: every outer
+attempt then gets a full set of inner attempts, so 3 layers of 4 attempts make 4 × 4 × 4 = 64 calls to a dependency that
+always fails. The attempt count is stored on the entity until the policy gives up, so an entity that *succeeded* and
+later enters the same policy again is still taken for a failed attempt.
+
 Links: `next` (**required**), `giveUp` (optional). Outputs: `NumberRequests`, `NumberAttempts`,
 `NumberRetries`, `NumberGivenUp`, `RetryAmplification` (attempts per request), `Retrying` (current).
 

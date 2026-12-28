@@ -20,6 +20,12 @@ and the packages use [semantic versioning](https://semver.org/) (pre-1.0: minor 
   assertions) when both sides are models, and `surgesim compare` prints the same list. The MCP `compare` tool returns it
   as `modelChanges`, and `@surgesim/report` exports `diffModels`. ([#19](https://github.com/NiloyBhattacharjee/surgesim/issues/19))
 
+### Fixed
+- Stacked `RetryPolicy`s (an inner policy whose `giveUp` leads to an outer one) now multiply, as real retry layers do.
+  The inner policy never forgot its attempt count, so when the outer policy retried, the inner one gave up at once:
+  3 layers of 4 attempts made 4 calls to a dependency that always fails instead of 4 × 4 × 4 = 64. Models that do not
+  send given-up requests into a `RetryPolicy` give identical results.
+
 ### Changed
 - The Python SDK needs Python 3.10 or later. Python 3.9 reached end of life in October 2025, and GitHub's runners no
   longer provide it, so it could no longer be tested.

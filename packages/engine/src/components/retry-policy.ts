@@ -12,7 +12,9 @@ import type { ComponentSchema } from "../schema/index.js";
  * it is a failed attempt: after a backoff delay it is forwarded again, until `maxAttempts` attempts
  * have been made, at which point it goes to `giveUp` (or is dropped and counted).
  *
- * The attempt count lives on the entity, so an entity should pass through a given RetryPolicy once.
+ * The attempt count lives on the entity until this policy gives up on it, so policies stack: link the inner policy's
+ * `giveUp` to the outer one, and every outer attempt gets a full set of inner attempts. An entity that *succeeded* and
+ * later enters the same policy again is still taken for a failed attempt.
  *
  * Delay before retry n (n = attempts made so far, starting at 1):
  * `d = min(maxDelay, baseDelay * multiplier^(n-1))`, then jitter: `none` uses d, `full` draws
@@ -87,7 +89,9 @@ export class RetryPolicy extends LinkedComponent {
     // A failed attempt came back.
     if (made >= this.maxAttempts) {
       this.givenUp++;
-      this.giveUpTarget?.addEntity(entity);
+      // Forget the count, so that a request an outer policy sends here again is fresh. Only on what is passed on: a duplicate
+      // delivery of the same entity (see MessageQueue) can still come back, and must find its attempts used up.
+      this.giveUpTarget?.addEntity({ ...entity, attributes: { ...entity.attributes, [this.attemptKey]: undefined } });
       return;
     }
     this.retries++;
