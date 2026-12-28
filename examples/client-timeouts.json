@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "Client timeouts: a 20 s spike that never ends",
+  "description": "60 requests/s into 10 workers of 0.1 s (60% busy), from clients that wait 1 s and make up to 3 attempts. In a 20 s spike to 300/s the queue grows past 1 s of work, so clients time out and retry while their abandoned requests keep their place. From then on 3 x 60 = 180/s arrive at a service that can do 100/s: it never recovers. Statistics cover 300 to 600 s, long after the spike: every worker is busy (pool.Utilisation 1) but no answer is in time (ok.count 0, ok.late about 30,000), client.RetryAmplification is 3 and the queue still grows by about 80/s. With maxAttempts 1, or maxLength 50 on the queue, the same spike passes and over 99.9% of requests are answered in time again.",
+  "settings": { "duration": 600, "warmUp": 300, "seed": 5, "replications": 5, "timeSeries": { "interval": 5, "outputs": ["queue.QueueLength", "pool.BusyWorkers"] } },
+  "components": [
+    {
+      "type": "EntityGenerator",
+      "name": "traffic",
+      "inputs": { "mode": "rateProfile", "rateProfile": [[0, 60], [60, 300], [80, 60]] },
+      "links": { "next": "client" }
+    },
+    {
+      "type": "RetryPolicy",
+      "name": "client",
+      "inputs": { "timeout": 1, "maxAttempts": 3 },
+      "links": { "next": "queue", "giveUp": "failed" }
+    },
+    { "type": "Queue", "name": "queue" },
+    {
+      "type": "WorkerPool",
+      "name": "pool",
+      "inputs": { "concurrency": 10, "serviceTime": { "dist": "exponential", "mean": 0.1 } },
+      "links": { "queue": "queue", "next": "ok" }
+    },
+    { "type": "EntitySink", "name": "ok" },
+    { "type": "EntitySink", "name": "failed" }
+  ]
+}

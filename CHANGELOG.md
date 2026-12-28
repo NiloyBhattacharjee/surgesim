@@ -6,6 +6,13 @@ and the packages use [semantic versioning](https://semver.org/) (pre-1.0: minor 
 ## [Unreleased]
 
 ### Added
+- Client timeouts: `RetryPolicy` takes a `timeout`, the seconds a client waits for each attempt. When it expires, a copy of
+  the request is retried or given up, and the original stays queued or in service, because servers are not told. So a model
+  can now show retries making a merely *slow* dependency worse, not only a failing one. New outputs: `NumberTimedOut` on
+  `RetryPolicy`, and `late` on `EntitySink` for answers nobody was waiting for any more, which are not in its `count`,
+  `mean` or percentiles. `timeout` in both SDKs. In `examples/client-timeouts.json` a 20 s spike leaves a service at 60%
+  load down for good. Models without a `timeout` give identical results, and both new outputs are 0. Read the limits in
+  [docs/model-format.md](docs/model-format.md) before gating on percentiles.
 - Session tracing: `runModel(model, { trace })` calls `trace({ replication, time, component, entity, createdAt })`
   each time an entity enters a component, so individual requests can be followed (or animated) through a model.
   Tracing never changes results and costs nothing when unused. `TraceEvent` is exported; see the engine README.

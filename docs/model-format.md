@@ -122,7 +122,9 @@ Links: `queue` (role `queue`, **required**), `next` (role `receiver`, optional).
 Outputs: `Utilisation` (time-weighted busy workers / capacity), `AverageBusyWorkers`, `BusyWorkers` (current).
 
 ### `EntitySink` — role `receiver`
-Records each entity's time in system. Outputs: `count`, `mean`, `p50`, `p95`, `p99` (seconds).
+Records each entity's time in system. Outputs: `count`, `mean`, `p50`, `p95`, `p99` (seconds), and `late`: answers that
+arrived after the client had stopped waiting for them (a `RetryPolicy` with a `timeout`). Late answers are not in `count`,
+`mean` or the percentiles.
 Input `percentiles` (`"exact"` or `"streaming"`, default `"exact"`): `exact` stores every time in system, so memory grows
 with the number of entities; `streaming` keeps a t-digest of a few hundred numbers instead, for long or high-rate runs
 and the browser. Streaming percentiles are approximate: tested on 10^6 heavy-tailed samples, p1 to p99.9 are within 1%
@@ -197,6 +199,7 @@ entity is forwarded immediately; one that returns is a failed attempt and is ret
 | `multiplier` | number ≥ 1 | `2` | Growth factor per retry. |
 | `maxDelay` | number ≥ 0 (s) | uncapped | Cap applied before jitter. |
 | `jitter` | `"none"` \| `"full"` \| `"equal"` | `"full"` | `none`: d. `full`: uniform on [0, d]. `equal`: uniform on [d/2, d]. |
+| `timeout` | number > 0 (s) | no timeout | How long the client waits for each attempt to reach an `EntitySink`. |
 
 The delay before retry *n* is `d = min(maxDelay, baseDelay × multiplier^(n−1))`.
 
@@ -205,8 +208,22 @@ attempt then gets a full set of inner attempts, so 3 layers of 4 attempts make 4
 always fails. The attempt count is stored on the entity until the policy gives up, so an entity that *succeeded* and
 later enters the same policy again is still taken for a failed attempt.
 
+**Client timeouts.** With a `timeout`, an attempt that takes longer counts as failed: a copy of the request is retried or
+given up as above. Servers are not told, so the original keeps its place in the queue or its worker, doing work nobody
+waits for. If it is answered after all, the sink counts it as `late`; if it comes back failed or throttled, it is ignored.
+An answer exactly at the timeout is in time. In a stack, every policy times its own attempts. This is how a short spike
+can take a service down for good: see [`examples/client-timeouts.json`](../examples/client-timeouts.json). Limits:
+
+- An answer means reaching an `EntitySink`, whichever one. The timeout therefore covers everything after the policy, not
+  only `next`, and a pool with no `next` looks like 100% timeouts.
+- A request dropped by a full `Queue` is dropped silently, so the client only finds out when its timeout expires. The same
+  goes for a throttled or rejected request without an `onThrottle` or `onReject` link.
+- Percentiles cover only the answers that came in time: requests that never got one do not raise them. Read them, and gate
+  them, together with the sink's `count` and `late` and the policy's `NumberGivenUp`.
+- It models a client that waits. Do not use it for fire-and-forget work behind a `MessageQueue`.
+
 Links: `next` (**required**), `giveUp` (optional). Outputs: `NumberRequests`, `NumberAttempts`,
-`NumberRetries`, `NumberGivenUp`, `RetryAmplification` (attempts per request), `Retrying` (current).
+`NumberRetries`, `NumberTimedOut`, `NumberGivenUp`, `RetryAmplification` (attempts per request), `Retrying` (current).
 
 ### `RateLimiter` — role `receiver`
 Token bucket. Starts full with `burst` tokens, refills at `rate` per second up to `burst`; each entity

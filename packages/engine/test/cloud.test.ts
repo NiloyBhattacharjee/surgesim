@@ -190,6 +190,29 @@ describe("WorkerPool without a queue is an M/M/c/c loss system (Erlang-B)", () =
   });
 });
 
+/** One request through three stacked RetryPolicies of 4 attempts into `db`. Each inner policy gives up to the one around it. */
+const stacked = (db: object, timeouts: number[] = [], duration = 20) => {
+  const layer = (name: string, next: string, giveUp: string, timeout?: number): Comp => ({
+    type: "RetryPolicy",
+    name,
+    inputs: { maxAttempts: 4, baseDelay: 0.01, jitter: "none", ...(timeout ? { timeout } : {}) },
+    links: { next, giveUp },
+  });
+  return run(
+    model(
+      [
+        gen("gen", "outer"),
+        layer("outer", "middle", "gaveUp", timeouts[0]),
+        layer("middle", "inner", "outer", timeouts[1]),
+        layer("inner", "db", "middle", timeouts[2]),
+        { type: "WorkerPool", name: "db", inputs: { concurrency: 100, ...db }, links: { onFailure: "inner" } },
+        sink("gaveUp"),
+      ],
+      { duration },
+    ),
+  );
+};
+
 describe("RetryPolicy: exponential backoff", () => {
   /** A blocker occupies the single worker; "gen" requests go through the RetryPolicy. */
   const retryModel = (retryInputs: object, poolService: number, requests: object = { interArrivalTime: 1, maxNumber: 1 }, duration = 50) =>
@@ -238,18 +261,8 @@ describe("RetryPolicy: exponential backoff", () => {
   });
 
   it("policies stack: 3 layers of 4 attempts over a database that always fails make 4^3 = 64 calls per request", () => {
-    // Each inner policy gives up to the one around it, so every outer attempt buys a full set of inner ones.
-    const layer = (name: string, next: string, giveUp: string): Comp => ({ type: "RetryPolicy", name, inputs: { maxAttempts: 4, baseDelay: 0.01, jitter: "none" }, links: { next, giveUp } });
-    const r = run(
-      model([
-        gen("gen", "outer"),
-        layer("outer", "middle", "gaveUp"),
-        layer("middle", "inner", "outer"),
-        layer("inner", "db", "middle"),
-        { type: "WorkerPool", name: "db", inputs: { concurrency: 1, serviceTime: 0.001, failureProbability: 1 }, links: { onFailure: "inner" } },
-        sink("gaveUp"),
-      ]),
-    );
+    // Every outer attempt buys a full set of inner ones.
+    const r = stacked({ serviceTime: 0.001, failureProbability: 1 });
     expect(val(r, "db.NumberFailed")).toBe(64);
     expect(val(r, "gaveUp.count")).toBe(1);
   });
@@ -285,6 +298,113 @@ describe("RetryPolicy: exponential backoff", () => {
       expect(val(r, "gaveUp.p50")!).toBeGreaterThanOrEqual(3.5);
       expect(val(r, "gaveUp.p99")!).toBeLessThanOrEqual(7);
     });
+  });
+});
+
+describe("RetryPolicy: client timeouts", () => {
+  /** One request at t=0 from a client with a 2 s timeout, into a queue with one worker. */
+  const client = (retryInputs: object, poolInputs: object, settings?: object) =>
+    model(
+      [
+        gen("gen", "client"),
+        { type: "RetryPolicy", name: "client", inputs: { timeout: 2, baseDelay: 1, jitter: "none", ...retryInputs }, links: { next: "queue", giveUp: "gaveUp" } },
+        { type: "Queue", name: "queue" },
+        { type: "WorkerPool", name: "pool", inputs: { concurrency: 1, ...poolInputs }, links: { queue: "queue", next: "ok", onFailure: "client" } },
+        sink("ok"),
+        sink("gaveUp"),
+      ],
+      settings,
+    );
+
+  it("the client retries and gives up while the server keeps working for nobody (hand timeline)", () => {
+    // Service 3 s, 2 attempts, backoff 1 s. Attempt 1 runs 0-3: the client stops waiting at 2 and retries at 3.
+    // Attempt 2 runs 3-6: the client stops waiting at 5 and gives up. The answers at t=3 and t=6 are both late.
+    const r = run(client({ maxAttempts: 2 }, { serviceTime: 3 }));
+    expect(val(r, "client.NumberTimedOut")).toBe(2);
+    expect(val(r, "client.NumberGivenUp")).toBe(1);
+    expect(val(r, "gaveUp.mean")).toBe(5);
+    expect(val(r, "ok.late")).toBe(2);
+    expect(val(r, "ok.count")).toBe(0);
+    expect(val(r, "pool.AverageBusyWorkers")).toBeCloseTo(6 / 20, 9); // 6 s of work in the 20 s run
+    // With a warm-up of 4 s only the second attempt counts: timed out at 5, answered late at 6.
+    const warm = run(client({ maxAttempts: 2 }, { serviceTime: 3 }, { duration: 20, warmUp: 4 }));
+    expect([val(warm, "client.NumberTimedOut"), val(warm, "ok.late")]).toEqual([1, 1]);
+  });
+
+  it("an abandoned attempt that fails later is ignored: the client has moved on", () => {
+    // The same timeline, but the calls end in failures at t=3 and t=6.
+    const r = run(client({ maxAttempts: 2 }, { serviceTime: 3, failureProbability: 1 }));
+    expect(val(r, "pool.NumberFailed")).toBe(2);
+    expect(val(r, "client.NumberAttempts")).toBe(2);
+    expect(val(r, "client.NumberGivenUp")).toBe(1);
+  });
+
+  it("an answer exactly at the timeout is in time, one tick later it is late", () => {
+    const answers = (m: object) => {
+      const r = run(m);
+      return { inTime: val(r, "ok.count"), late: val(r, "ok.late"), timedOut: val(r, "client.NumberTimedOut") };
+    };
+    expect(answers(client({ maxAttempts: 1 }, { serviceTime: 2 }))).toEqual({ inTime: 1, late: 0, timedOut: 0 });
+    expect(answers(client({ maxAttempts: 1 }, { serviceTime: 2.000001 }))).toEqual({ inTime: 0, late: 1, timedOut: 1 });
+    // A timeout below the clock's resolution (0.4 s, 1 s ticks) still waits one tick.
+    expect(answers(client({ maxAttempts: 1, timeout: 0.4 }, { serviceTime: 1 }, { duration: 20, ticksPerSecond: 1 }))).toEqual({ inTime: 1, late: 0, timedOut: 0 });
+  });
+
+  const dead = { serviceTime: 1e6 };
+  const failing = { serviceTime: 0.4, failureProbability: 1 };
+  it.each([
+    // Equal timeouts: every layer retries on its own timer. The outer one gives up after 4 x 1 s and 0.01 + 0.02 + 0.04 s of backoff.
+    { db: dead, timeouts: [1, 1, 1], timedOut: [4, 16, 64], gaveUpAt: 4.07 },
+    // Patient outer layers hear the inner one give up instead: 4 x 1 + 0.07 = 4.07 s, 4 x 4.07 + 0.07 = 16.35 s, 4 x 16.35 + 0.07 = 65.47 s.
+    { db: dead, timeouts: [100, 20, 1], timedOut: [0, 0, 64], gaveUpAt: 65.47 },
+    // Only the outer client has a timeout, shorter than the 4 x 0.4 + 0.07 = 1.67 s of failures inside it. Nobody tells the inner layers.
+    { db: failing, timeouts: [1], timedOut: [4, 0, 0], gaveUpAt: 4.07 },
+  ])("3 layers of 4 attempts make 4^3 = 64 calls per request (database $db, timeouts $timeouts)", ({ db, timeouts, timedOut, gaveUpAt }) => {
+    const r = stacked(db, timeouts, 200);
+    expect(val(r, "db.BusyWorkers")! + val(r, "db.NumberFailed")!).toBe(64);
+    expect(["outer", "middle", "inner"].map((p) => val(r, `${p}.NumberTimedOut`))).toEqual(timedOut);
+    expect(val(r, "gaveUp.count")).toBe(1);
+    expect(val(r, "gaveUp.mean")).toBeCloseTo(gaveUpAt, 6);
+  });
+
+  it("a later step that fails back to the outer policy also ends the inner attempt it came through", () => {
+    // outer (2 attempts) -> inner (timeout 1 s) -> call (0.5 s, succeeds) -> save (0.1 s, always fails) -> outer, which waits
+    // 10 s. Each outer attempt reaches save once, and no timer outlives its attempt: not inner's 1 s, not outer's own 50 s.
+    for (const timeout of [undefined, 50]) {
+      const r = run(
+        model(
+          [
+            gen("gen", "outer"),
+            { type: "RetryPolicy", name: "outer", inputs: { maxAttempts: 2, baseDelay: 10, jitter: "none", ...(timeout ? { timeout } : {}) }, links: { next: "inner" } },
+            { type: "RetryPolicy", name: "inner", inputs: { timeout: 1 }, links: { next: "call", giveUp: "outer" } },
+            { type: "WorkerPool", name: "call", inputs: { concurrency: 9, serviceTime: 0.5 }, links: { next: "save", onFailure: "inner" } },
+            { type: "WorkerPool", name: "save", inputs: { concurrency: 9, serviceTime: 0.1, failureProbability: 1 }, links: { onFailure: "outer" } },
+          ],
+          { duration: 100 },
+        ),
+      );
+      expect(val(r, "save.NumberFailed")).toBe(2);
+      expect(val(r, "outer.NumberGivenUp")).toBe(1);
+      expect([val(r, "inner.NumberTimedOut"), val(r, "outer.NumberTimedOut")]).toEqual([0, 0]);
+    }
+  });
+
+  it("a Topic's slower branch is not late when the first answer was in time", () => {
+    const branch = (name: string, serviceTime: number, next: string): Comp => ({ type: "WorkerPool", name, inputs: { concurrency: 1, serviceTime }, links: { next } });
+    const r = run(
+      model([
+        gen("gen", "client"),
+        { type: "RetryPolicy", name: "client", inputs: { timeout: 2 }, links: { next: "topic" } },
+        { type: "Topic", name: "topic", links: { subscribers: ["fast", "slow"] } },
+        branch("fast", 1, "a"),
+        branch("slow", 5, "b"),
+        sink("a"),
+        sink("b"),
+      ]),
+    );
+    expect(val(r, "client.NumberAttempts")).toBe(1);
+    expect([val(r, "a.count"), val(r, "a.late")]).toEqual([1, 0]);
+    expect([val(r, "b.count"), val(r, "b.late")]).toEqual([1, 0]);
   });
 });
 

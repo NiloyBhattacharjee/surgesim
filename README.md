@@ -42,7 +42,7 @@ and easy to get wrong in production.
 | Choosing a Lambda concurrency limit | What avoids throttling without paying for idle capacity? | `ThrottleFraction`, `ColdStarts`, `Cost` |
 | Sizing an SQS consumer | How many workers keep the backlog under 5 minutes at peak? | `AverageQueueTime`, `Backlog` over time |
 | Visibility timeout bugs | Why are messages processed twice? | `NumberRedelivered`, `StaleAcks`, dead letters |
-| Retry storms | Do our retries make a slow dependency worse? | `RetryAmplification` |
+| Retry storms | Do our retries make a slow dependency worse? | `RetryAmplification`, `late` answers and `NumberGivenUp`, with the clients' `timeout` set |
 | Autoscaling tuning | Does scaling react fast enough to a sudden spike? | p99 and backlog during the spike |
 | Cost versus latency | Is the cheaper, slower instance type good enough? | `surgesim compare`: cost, p99, verdicts |
 | Rate limit design | What burst size protects the backend without rejecting too much? | `RejectionFraction`, backend utilisation |
@@ -177,7 +177,7 @@ in TypeScript.
 | `Queue`, `Server`, `EntitySink` | FIFO queue with optional capacity, parallel workers, and the end of the line (latency percentiles) |
 | `MessageQueue` | SQS-style visibility timeout, redelivery, `maxReceiveCount`, dead-letter queue |
 | `WorkerPool` | concurrency limit, cold starts, idle reclaim, throttling, failures, per-second/per-request pricing |
-| `RetryPolicy` | exponential backoff with `none` / `full` / `equal` jitter, `maxDelay`, give-up routing |
+| `RetryPolicy` | exponential backoff with `none` / `full` / `equal` jitter, `maxDelay`, give-up routing, and a client `timeout` that leaves the abandoned request running |
 | `RateLimiter` | token bucket |
 | `Autoscaler` | target-tracking scaling with provisioning delay, scale-in cooldown or HPA-style stabilisation window, and whole-pod steps |
 | `Topic` | SNS-style fan-out: a copy of each message to every subscriber, with per-subscription filter probabilities |
@@ -197,6 +197,7 @@ prints the machine-readable form.
 | [`examples/sqs-dlq.json`](examples/sqs-dlq.json) | SQS visibility timeout (10 s) shorter than processing time (mean 12 s): redeliveries, duplicate processing, a dead-letter queue. With a 60 s timeout utilisation drops to the expected 2 × 12 / 40 = 0.6 |
 | [`examples/serverless-cold-start.json`](examples/serverless-cold-start.json) | a function with a concurrency limit, cold starts and idle reclaim; a 5x spike throttles calls that retry with jittered backoff |
 | [`examples/retry-storm.json`](examples/retry-storm.json) | a flaky, nearly-saturated dependency with immediate retries amplifies its own load (`RetryAmplification`) |
+| [`examples/client-timeouts.json`](examples/client-timeouts.json) | a service at 60% load whose clients wait 1 s and try 3 times: a 20 s spike takes it down for good. Minutes later every worker is busy, no answer is in time and the queue still grows by about 80/s; with one attempt per request, or a queue capped at 50, it recovers |
 | [`examples/autoscaled-service.json`](examples/autoscaled-service.json) | a queue-fed service under a 4x spike: autoscaler, pricing, and SLO/budget assertions that fail the run (exit 3) if scaling is too slow |
 | [`examples/rate-limited-api.json`](examples/rate-limited-api.json) | a token-bucket limiter sheds an 80/s burst (about 25% rejected) so the worker pool behind it barely throttles |
 | [`examples/sns-fan-out.json`](examples/sns-fan-out.json) | a topic fans orders out to a fast billing queue and a filtered, under-provisioned audit queue: audit backs up (p95 about 3.4 s) while billing stays at 0.2 s |
@@ -266,6 +267,10 @@ and asserts that 95% confidence intervals contain the closed-form results:
 - **M/M/c** (λ=4, μ=1, c=5): utilisation 0.8, Lq ≈ 2.2165, Wq ≈ 0.5541, W ≈ 1.5541.
 - **M/M/c/c loss system**: a queue-less `WorkerPool` throttles exactly the **Erlang-B** fraction B ≈ 0.19907, and its
   utilisation is the carried load a(1−B)/c.
+- **Client timeouts**: when nothing queues and service is exponential, attempts miss the timeout independently with
+  p = e^(−timeout/mean). For p = 1/e and 3 attempts, a share 1−p³ ≈ 0.950 of requests is answered in time and
+  `RetryAmplification` is (1−p³)/(1−p) ≈ 1.503. Three stacked layers of 4 attempts make exactly 4³ = 64 calls to a
+  database that is down.
 - **Imported infrastructure**: a CDK-style stack with a function of reserved concurrency 20 receiving 10 msg/s at 0.5 s
   each shows utilisation λ·E[S]/c = 0.25; an API Gateway throttle of 20/s against 50/s offered rejects about 60%.
 - **Hand-calculable timelines**: visibility-timeout redelivery and dead-lettering, backoff delays and jitter means,

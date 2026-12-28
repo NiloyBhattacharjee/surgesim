@@ -73,6 +73,26 @@ describe("RunOptions.trace: following entities through the model", () => {
     expect(path).toEqual(["gen", "retry", "pool", "retry", "pool", "retry", "pool", "retry", "lost"]);
   });
 
+  it("follows a request past a client timeout: a copy with a new id is retried while the original carries on (hand timeline)", () => {
+    // Service 3 s, timeout 2 s, 2 attempts, backoff 1 s: the client stops waiting at t=2 and t=5, the answers come at t=3 and t=6.
+    const model = load([
+      { type: "EntityGenerator", name: "gen", inputs: { interArrivalTime: 1, maxNumber: 1 }, links: { next: "client" } },
+      { type: "RetryPolicy", name: "client", inputs: { timeout: 2, maxAttempts: 2, baseDelay: 1, jitter: "none" }, links: { next: "pool", giveUp: "lost" } },
+      { type: "WorkerPool", name: "pool", inputs: { concurrency: 1, serviceTime: 3 }, links: { next: "ok" } },
+      { type: "EntitySink", name: "ok" },
+      { type: "EntitySink", name: "lost" },
+    ]);
+    const { events } = traced(model, { replications: 1 });
+    expect(events.map(({ entity, component, time }) => [entity, component, time])).toEqual([
+      [0, "gen", 0], [0, "client", 0], [0, "pool", 0],
+      [1, "client", 2],
+      [0, "ok", 3], [1, "pool", 3],
+      [2, "client", 5], [2, "lost", 5],
+      [1, "ok", 6],
+    ]);
+    expect(events.every((e) => e.createdAt === 0)).toBe(true);
+  });
+
   it("a Topic's copies get new ids but keep the original's creation time", () => {
     const model = load([
       { type: "EntityGenerator", name: "gen", inputs: { interArrivalTime: 1, firstArrivalTime: 2, maxNumber: 1 }, links: { next: "topic" } },

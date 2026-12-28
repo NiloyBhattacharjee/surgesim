@@ -399,7 +399,7 @@ describe("the loader never throws on bad input", () => {
     components: [
       { type: "EntityGenerator", name: "gen", inputs: { mode: "rateProfile", rateProfile: [[0, 5], [10, 20]] }, links: { next: "limiter" } },
       { type: "RateLimiter", name: "limiter", inputs: { rate: 10, burst: 5 }, links: { next: "retry", onReject: "rejected" } },
-      { type: "RetryPolicy", name: "retry", inputs: { maxAttempts: 3, baseDelay: 0.1 }, links: { next: "pool", giveUp: "failed" } },
+      { type: "RetryPolicy", name: "retry", inputs: { maxAttempts: 3, baseDelay: 0.1, timeout: 0.4 }, links: { next: "pool", giveUp: "failed" } },
       { type: "MessageQueue", name: "queue", inputs: { visibilityTimeout: 2, maxReceiveCount: 2 }, links: { deadLetter: "dlq" } },
       { type: "WorkerPool", name: "pool", inputs: { concurrency: 3, serviceTime: { dist: "lognormal", mean: 0.2, stdDev: 0.1 }, coldStartTime: 0.3, failureProbability: 0.1 }, links: { queue: "queue", next: "sink", onFailure: "retry" } },
       { type: "Autoscaler", name: "scaler", inputs: { maxConcurrency: 8, evaluationInterval: 2 }, links: { target: "pool" } },

@@ -23,7 +23,7 @@ SPECS = {
     "EntitySink": {
         "inputs": ["percentiles"],
         "links": [],
-        "outputs": ["count", "mean", "p50", "p95", "p99"],
+        "outputs": ["count", "mean", "p50", "p95", "p99", "late"],
     },
     "MessageQueue": {
         "inputs": ["visibilityTimeout", "maxReceiveCount", "costPerMillionRequests"],
@@ -45,9 +45,9 @@ SPECS = {
         ],
     },
     "RetryPolicy": {
-        "inputs": ["maxAttempts", "baseDelay", "multiplier", "maxDelay", "jitter"],
+        "inputs": ["maxAttempts", "baseDelay", "multiplier", "maxDelay", "jitter", "timeout"],
         "links": ["next", "giveUp"],
-        "outputs": ["NumberRequests", "NumberAttempts", "NumberRetries", "NumberGivenUp", "RetryAmplification", "Retrying"],
+        "outputs": ["NumberRequests", "NumberAttempts", "NumberRetries", "NumberTimedOut", "NumberGivenUp", "RetryAmplification", "Retrying"],
     },
     "RateLimiter": {
         "inputs": ["rate", "burst"],

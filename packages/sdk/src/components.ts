@@ -25,7 +25,7 @@ export const SPECS = {
   EntitySink: {
     inputs: ["percentiles"],
     links: [],
-    outputs: ["count", "mean", "p50", "p95", "p99"],
+    outputs: ["count", "mean", "p50", "p95", "p99", "late"],
   },
   MessageQueue: {
     inputs: ["visibilityTimeout", "maxReceiveCount", "costPerMillionRequests"],
@@ -47,9 +47,9 @@ export const SPECS = {
     ],
   },
   RetryPolicy: {
-    inputs: ["maxAttempts", "baseDelay", "multiplier", "maxDelay", "jitter"],
+    inputs: ["maxAttempts", "baseDelay", "multiplier", "maxDelay", "jitter", "timeout"],
     links: ["next", "giveUp"],
-    outputs: ["NumberRequests", "NumberAttempts", "NumberRetries", "NumberGivenUp", "RetryAmplification", "Retrying"],
+    outputs: ["NumberRequests", "NumberAttempts", "NumberRetries", "NumberTimedOut", "NumberGivenUp", "RetryAmplification", "Retrying"],
   },
   RateLimiter: {
     inputs: ["rate", "burst"],
@@ -150,6 +150,8 @@ export interface RetryPolicyProps extends Common {
   multiplier?: number;
   maxDelay?: number;
   jitter?: "none" | "full" | "equal";
+  /** Seconds the client waits for each attempt to reach an EntitySink before it retries or gives up; the abandoned attempt keeps running (default: no timeout). */
+  timeout?: number;
   /** The thing that can fail. */
   next?: Ref;
   giveUp?: Ref;

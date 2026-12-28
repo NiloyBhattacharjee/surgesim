@@ -26,7 +26,8 @@ runModel(loaded.model, { replications: 1, trace: (e) => { if (e.entity === 0) pa
 ```
 
 Tracing never changes results. A `Topic`'s copies get new ids and keep the original's `createdAt`; a `RetryPolicy` shows
-up once per attempt.
+up once per attempt. When a client `timeout` expires, the request goes on as a copy with a new id, and the abandoned
+original keeps its own.
 
 The component type names are exact and case-sensitive (`EntityGenerator`, `Queue`, `Server`, `EntitySink`, ...); if you
 get one wrong, `loadModel` lists the valid types.

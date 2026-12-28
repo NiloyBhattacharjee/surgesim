@@ -1,7 +1,31 @@
-import { Priority } from "../kernel/index.js";
+import { Priority, type EventHandle } from "../kernel/index.js";
 import { LinkedComponent, type ComponentInit, type MovingEntity, type SimContext } from "../model/index.js";
 import type { SampleProvider } from "../rng/index.js";
 import type { ComponentSchema } from "../schema/index.js";
+
+/** One attempt, kept on the entity that carries it. Policies stack, so attempts nest: `outer` is the one this is part of. */
+interface Attempt {
+  readonly client: RetryPolicy;
+  readonly outer: Attempt | undefined;
+  timer?: EventHandle;
+  timedOut: boolean;
+}
+const ATTEMPT = "attempt";
+const attemptOf = (entity: MovingEntity) => entity.attributes[ATTEMPT] as Attempt | undefined;
+
+/**
+ * `entity` is back with its client: the one that made attempt `last` if it failed, or every client if it reached an
+ * EntitySink (no `last`). Ends those attempts, innermost first, by stopping their timers. Returns false if one of them
+ * had already timed out: that client has moved on, so nobody is waiting for this.
+ */
+export function settle(entity: MovingEntity, last?: Attempt): boolean {
+  for (let a = attemptOf(entity); a !== undefined; a = a.outer) {
+    if (a.timedOut) return false;
+    a.timer?.cancel();
+    if (a === last) break;
+  }
+  return true;
+}
 
 /**
  * Retries failed attempts with exponential backoff and jitter.
@@ -15,6 +39,10 @@ import type { ComponentSchema } from "../schema/index.js";
  * The attempt count lives on the entity until this policy gives up on it, so policies stack: link the inner policy's
  * `giveUp` to the outer one, and every outer attempt gets a full set of inner attempts. An entity that *succeeded* and
  * later enters the same policy again is still taken for a failed attempt.
+ *
+ * With a `timeout` the client also stops waiting: an attempt that has not reached an EntitySink by then counts as failed,
+ * and a copy of the request is retried or given up. Servers are not told, so the original stays queued or in service. If it
+ * is answered after all, the sink counts it as `late`; if it comes back failed or throttled, it is ignored.
  *
  * Delay before retry n (n = attempts made so far, starting at 1):
  * `d = min(maxDelay, baseDelay * multiplier^(n-1))`, then jitter: `none` uses d, `full` draws
@@ -31,6 +59,7 @@ export class RetryPolicy extends LinkedComponent {
       { key: "multiplier", type: "number", unit: "dimensionless", min: 1, default: 2, required: false, description: "Backoff growth factor per retry." },
       { key: "maxDelay", type: "number", unit: "time", min: 0, required: false, description: "Cap on the delay before jitter (seconds). Uncapped if omitted." },
       { key: "jitter", type: "enum", unit: "dimensionless", options: ["none", "full", "equal"], default: "full", required: false, description: "Randomisation of each delay." },
+      { key: "timeout", type: "number", unit: "time", min: 0.000001, required: false, description: "Seconds the client waits for each attempt to reach an EntitySink. Then it retries or gives up, while the abandoned attempt keeps its place in the queue or its worker. No timeout if omitted." },
     ],
     links: [
       { key: "next", description: "Where each attempt is sent (the thing that can fail).", required: true, accepts: "receiver" },
@@ -40,6 +69,7 @@ export class RetryPolicy extends LinkedComponent {
       { key: "NumberRequests", unit: "dimensionless", description: "Fresh requests received.", get: (r) => r.requests },
       { key: "NumberAttempts", unit: "dimensionless", description: "Attempts sent to next (first attempts plus retries).", get: (r) => r.attempts },
       { key: "NumberRetries", unit: "dimensionless", description: "Retries scheduled.", get: (r) => r.retries },
+      { key: "NumberTimedOut", unit: "dimensionless", description: "Attempts the client stopped waiting for (timeout).", get: (r) => r.timedOut },
       { key: "NumberGivenUp", unit: "dimensionless", description: "Requests that exhausted maxAttempts.", get: (r) => r.givenUp },
       { key: "RetryAmplification", unit: "dimensionless", description: "Attempts per fresh request: the load multiplier retries put on the downstream.", get: (r) => (r.requests === 0 ? NaN : r.attempts / r.requests) },
       { key: "Retrying", unit: "dimensionless", series: true, description: "Requests currently waiting out a backoff delay.", get: (r) => r.waiting },
@@ -53,10 +83,12 @@ export class RetryPolicy extends LinkedComponent {
   private readonly maxDelay: number;
   private readonly jitter: string;
   private readonly unit: SampleProvider;
+  private readonly timeoutTicks: number | undefined;
   private giveUpTarget: LinkedComponent | null = null;
   private requests = 0;
   private attempts = 0;
   private retries = 0;
+  private timedOut = 0;
   private givenUp = 0;
   private waiting = 0;
 
@@ -70,6 +102,8 @@ export class RetryPolicy extends LinkedComponent {
     this.maxDelay = (i["maxDelay"] as number | undefined) ?? Infinity;
     this.jitter = i["jitter"] as string;
     this.unit = this.makeSampler({ dist: "uniform", min: 0, max: 1 }, "jitter");
+    const timeout = i["timeout"] as number | undefined;
+    this.timeoutTicks = timeout === undefined ? undefined : Math.max(1, ctx.kernel.secondsToTicks(timeout));
   }
 
   override setLink(key: string, target: LinkedComponent): void {
@@ -86,7 +120,12 @@ export class RetryPolicy extends LinkedComponent {
       this.send(entity);
       return;
     }
-    // A failed attempt came back.
+    // A failed attempt came back. End it, with any inner attempt still open: the failure may come from a step after an inner policy.
+    for (let a = attemptOf(entity); a !== undefined; a = a.outer) {
+      if (a.client !== this) continue;
+      if (!settle(entity, a)) return;
+      entity.attributes[ATTEMPT] = a.outer;
+    }
     if (made >= this.maxAttempts) {
       this.givenUp++;
       // Forget the count, so that a request an outer policy sends here again is fresh. Only on what is passed on: a duplicate
@@ -107,6 +146,17 @@ export class RetryPolicy extends LinkedComponent {
 
   private send(entity: MovingEntity): void {
     this.attempts++;
+    const attempt: Attempt = { client: this, outer: attemptOf(entity), timedOut: false };
+    if (this.timeoutTicks !== undefined) {
+      const before = { ...entity.attributes }; // a retry starts from here, not from what the abandoned attempt went through
+      // LOW: an answer that arrives exactly at the timeout is in time.
+      attempt.timer = this.ctx.kernel.schedule(this.timeoutTicks, Priority.LOW, () => {
+        attempt.timedOut = true;
+        this.timedOut++;
+        this.addEntity(this.ctx.copyEntity({ ...entity, attributes: before }));
+      });
+    }
+    entity.attributes[ATTEMPT] = attempt;
     this.next?.addEntity(entity);
   }
 
@@ -128,6 +178,7 @@ export class RetryPolicy extends LinkedComponent {
     this.requests = 0;
     this.attempts = 0;
     this.retries = 0;
+    this.timedOut = 0;
     this.givenUp = 0;
   }
 }
